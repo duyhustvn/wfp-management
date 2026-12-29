@@ -1,0 +1,18 @@
+[package]
+name = "wfp-core"
+version.workspace = true
+edition.workspace = true
+description = "Safe Rust core library for querying, comparing, and managing Windows Filtering Platform (WFP) rules"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Rpc",
+] }

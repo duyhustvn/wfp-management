@@ -1,0 +1,11 @@
+[package]
+name = "wfp-gui"
+version.workspace = true
+edition.workspace = true
+description = "egui desktop GUI for viewing and safely managing Windows Filtering Platform (WFP) rules"
+
+[dependencies]
+wfp-core = { path = "../wfp-core" }
+eframe = "0.31"
+egui_extras = "0.31"
+rfd = "0.15"
