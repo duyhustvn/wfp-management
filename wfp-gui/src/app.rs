@@ -200,6 +200,7 @@ impl<B: WfpBackend> WfpGuiApp<B> {
         let summary_all = self.state.summary_all();
         let summary_filtered = self.state.summary_filtered();
         let layers = self.state.manager.distinct_layers();
+        let sublayers = self.state.manager.distinct_sublayers();
         let providers = self.state.manager.distinct_providers();
 
         egui::TopBottomPanel::top("filter_bar").show(ctx, |ui| {
@@ -278,6 +279,30 @@ impl<B: WfpBackend> WfpGuiApp<B> {
                                 &mut self.state.query.layer,
                                 Some(layer.clone()),
                                 layer,
+                            );
+                        }
+                    });
+
+                let current_sublayer = self
+                    .state
+                    .query
+                    .sublayer
+                    .as_deref()
+                    .unwrap_or("Tất cả SubLayer");
+                egui::ComboBox::from_id_salt("sublayer_filter")
+                    .width(200.0)
+                    .selected_text(current_sublayer)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.state.query.sublayer,
+                            None,
+                            "Tất cả SubLayer",
+                        );
+                        for sub in &sublayers {
+                            ui.selectable_value(
+                                &mut self.state.query.sublayer,
+                                Some(sub.clone()),
+                                sub,
                             );
                         }
                     });
@@ -1184,6 +1209,9 @@ impl<B: WfpBackend> WfpGuiApp<B> {
         let sel_layer = self.state.selected_layer().cloned();
         let mut jump_sublayer: Option<String> = None;
         let mut jump_layer: Option<String> = None;
+        let mut add_rule_in_sublayer: Option<String> = None;
+        let mut export_sublayer_json_req: Option<(String, String)> = None;
+        let mut export_sublayer_csv_req: Option<(String, String)> = None;
         let mut inspect_sub_acl_clicked = false;
 
         egui::SidePanel::right("layers_detail_panel")
@@ -1254,12 +1282,29 @@ impl<B: WfpBackend> WfpGuiApp<B> {
                                     kv_row(ui, "Số rule hiện có", &rule_count.to_string());
                                 });
 
-                            if rule_count > 0 {
-                                ui.add_space(10.0);
-                                if ui.button("Xem rules trong SubLayer này →").clicked() {
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if rule_count > 0
+                                    && ui.button("Xem rules trong SubLayer này →").clicked()
+                                {
                                     jump_sublayer = Some(s.name.clone());
                                 }
-                            }
+                                if rule_count > 0
+                                    && ui.button("📄 Xuất JSON").clicked()
+                                {
+                                    export_sublayer_json_req =
+                                        Some((s.sublayer_key.clone(), s.display_name().to_string()));
+                                }
+                                if rule_count > 0
+                                    && ui.button("📊 Xuất CSV").clicked()
+                                {
+                                    export_sublayer_csv_req =
+                                        Some((s.sublayer_key.clone(), s.display_name().to_string()));
+                                }
+                                if ui.button("+ Thêm rule vào SubLayer này").clicked() {
+                                    add_rule_in_sublayer = Some(s.sublayer_key.clone());
+                                }
+                            });
 
                             ui.add_space(12.0);
                             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1348,8 +1393,31 @@ impl<B: WfpBackend> WfpGuiApp<B> {
         if inspect_sub_acl_clicked {
             self.state.load_acl_for_selected_sublayer();
         }
+        if let Some((sub_key, sub_name)) = export_sublayer_json_req {
+            let file_name = format!("wfp_sublayer_{}.json", sanitize_filename(&sub_name));
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&file_name)
+                .add_filter("JSON", &["json"])
+                .save_file()
+            {
+                self.state.export_sublayer_json(&sub_key, &sub_name, &path);
+            }
+        }
+        if let Some((sub_key, sub_name)) = export_sublayer_csv_req {
+            let file_name = format!("wfp_sublayer_{}.csv", sanitize_filename(&sub_name));
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&file_name)
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            {
+                self.state.export_sublayer_csv(&sub_key, &sub_name, &path);
+            }
+        }
         if let Some(name) = jump_sublayer {
             self.state.jump_to_rules_for_sublayer(&name);
+        }
+        if let Some(sub_key) = add_rule_in_sublayer {
+            self.state.add_form.reset_and_open_with_sublayer(&sub_key);
         }
         if let Some(name) = jump_layer {
             self.state.jump_to_rules_for_layer(&name);
@@ -1562,13 +1630,26 @@ impl<B: WfpBackend> WfpGuiApp<B> {
             return;
         }
         let is_dynamic = self.state.manager.is_dynamic();
+        let sublayers: Vec<(String, String, u16)> = self
+            .state
+            .manager
+            .all_sublayers()
+            .iter()
+            .map(|s| {
+                (
+                    s.sublayer_key.clone(),
+                    s.display_name().to_string(),
+                    s.weight,
+                )
+            })
+            .collect();
         let mut should_submit = false;
         let mut should_close = false;
 
-        egui::Window::new("Thêm WFP Rule mới (An toàn trong SubLayer riêng)")
+        egui::Window::new("Thêm WFP Rule mới")
             .collapsible(false)
             .resizable(false)
-            .default_width(500.0)
+            .default_width(520.0)
             .show(ctx, |ui| {
                 egui::Grid::new("add_rule_form_grid")
                     .num_columns(2)
@@ -1747,6 +1828,45 @@ impl<B: WfpBackend> WfpGuiApp<B> {
                         ui.add(egui::Slider::new(&mut self.state.add_form.weight, 0..=15));
                         ui.end_row();
 
+                        ui.label("SubLayer đích:");
+                        let current_sub_key = self.state.add_form.sublayer_key.trim().to_string();
+                        let selected_sub_label = if current_sub_key.is_empty() {
+                            "WFP Manager (mặc định)".to_string()
+                        } else if let Some((_, name, w)) = sublayers
+                            .iter()
+                            .find(|(k, _, _)| k.eq_ignore_ascii_case(&current_sub_key))
+                        {
+                            format!("{} (0x{:04X})", name, w)
+                        } else {
+                            format!("Tùy chỉnh: {}", current_sub_key)
+                        };
+                        egui::ComboBox::from_id_salt("add_rule_sublayer")
+                            .width(300.0)
+                            .selected_text(selected_sub_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.state.add_form.sublayer_key,
+                                    String::new(),
+                                    "WFP Manager (mặc định)",
+                                );
+                                for (key, name, w) in &sublayers {
+                                    ui.selectable_value(
+                                        &mut self.state.add_form.sublayer_key,
+                                        key.clone(),
+                                        format!("{} (0x{:04X})", name, w),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("SubLayer GUID:");
+                        ui.add(
+                            TextEdit::singleline(&mut self.state.add_form.sublayer_key)
+                                .desired_width(300.0)
+                                .hint_text("Để trống = SubLayer mặc định của WFP Manager"),
+                        );
+                        ui.end_row();
+
                         ui.label("Lưu vĩnh viễn:");
                         ui.add_enabled(
                             !is_dynamic,
@@ -1761,6 +1881,17 @@ impl<B: WfpBackend> WfpGuiApp<B> {
                         );
                         ui.end_row();
                     });
+
+                if !self.state.add_form.sublayer_key.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Lưu ý: SubLayer đích phải cho phép quyền ghi (ACL) và tương thích Dynamic/Persistent. Provider vẫn là WFP Manager để xóa lại an toàn.",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(235, 195, 95)),
+                    );
+                }
 
                 if let Some(ref err) = self.state.add_form.validation_error {
                     ui.add_space(6.0);
@@ -2184,5 +2315,24 @@ fn render_acl_result_section(
                 ui.label(RichText::new(&info.sddl).monospace().small());
             });
         }
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "sublayer".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
     }
 }

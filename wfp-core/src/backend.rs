@@ -221,7 +221,7 @@ impl WfpBackend for MockWfpBackend {
         self.next_id += 1;
         let key = generate_guid().to_string();
 
-        let (prov_name, prov_key, sub_name, sub_key) = if self.dynamic {
+        let (prov_name, prov_key, default_sub_name, default_sub_key) = if self.dynamic {
             (
                 MANAGER_DYNAMIC_PROVIDER_NAME,
                 MANAGER_DYNAMIC_PROVIDER_KEY_STR,
@@ -235,6 +235,21 @@ impl WfpBackend for MockWfpBackend {
                 MANAGER_SUBLAYER_NAME,
                 MANAGER_SUBLAYER_KEY_STR,
             )
+        };
+
+        let (sub_name, sub_key) = match spec.sublayer_key {
+            Some(custom_key) => {
+                let key_str = custom_key.to_string();
+                let looked_up = self
+                    .sublayers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s.sublayer_key.eq_ignore_ascii_case(&key_str))
+                    .map(|s| (s.display_name().to_string(), s.sublayer_key.clone()));
+                looked_up.unwrap_or_else(|| (key_str.clone(), key_str))
+            }
+            None => (default_sub_name.to_string(), default_sub_key.to_string()),
         };
 
         let mut conditions = Vec::new();

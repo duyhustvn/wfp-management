@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::WfpError;
-use crate::resolve::{csv_escape, json_escape, parse_ipv4_cidr, parse_ipv6_cidr};
+use crate::resolve::{csv_escape, json_escape, parse_ipv4_cidr, parse_ipv6_cidr, GuidKey};
 
 /// Dedicated Provider & SubLayer GUIDs owned by `wfp-manager` so managed rules are
 /// cleanly isolated from system / Windows Firewall / Antivirus rules.
@@ -446,6 +446,9 @@ pub struct NewRuleSpec {
     pub local_port: PortFilter,
     pub weight: u8,
     pub persistent: bool,
+    /// Optional target SubLayer GUID (`{...}` or bare). When `None`, the rule is
+    /// placed into WFP Manager's own default SubLayer for the active session mode.
+    pub sublayer_key: Option<String>,
 }
 
 impl Default for NewRuleSpec {
@@ -464,6 +467,7 @@ impl Default for NewRuleSpec {
             local_port: PortFilter::Any,
             weight: 10,
             persistent: false,
+            sublayer_key: None,
         }
     }
 }
@@ -484,6 +488,7 @@ pub struct ValidatedRuleSpec {
     pub local_port: PortFilter,
     pub weight: u8,
     pub persistent: bool,
+    pub sublayer_key: Option<GuidKey>,
 }
 
 impl ValidatedRuleSpec {
@@ -627,6 +632,16 @@ impl NewRuleSpec {
             ));
         }
 
+        let sublayer_key = match self
+            .sublayer_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(GuidKey::parse(raw).map_err(WfpError::Validation)?),
+            None => None,
+        };
+
         Ok(ValidatedRuleSpec {
             name,
             description: self.description.trim().to_string(),
@@ -641,6 +656,7 @@ impl NewRuleSpec {
             local_port: self.local_port,
             weight: self.weight,
             persistent: self.persistent,
+            sublayer_key,
         })
     }
 }
@@ -721,6 +737,7 @@ pub struct FilterQuery {
     pub search: String,
     pub action: ActionFilter,
     pub layer: Option<String>,
+    pub sublayer: Option<String>,
     pub provider: Option<String>,
     pub managed_only: bool,
     pub sort_by: SortColumn,
@@ -737,6 +754,11 @@ impl FilterQuery {
         }
         if let Some(ref layer) = self.layer {
             if !layer.is_empty() && rule.layer != *layer {
+                return false;
+            }
+        }
+        if let Some(ref sublayer) = self.sublayer {
+            if !sublayer.is_empty() && rule.sublayer != *sublayer {
                 return false;
             }
         }
@@ -1182,6 +1204,34 @@ mod tests {
             bind_ok.validate(true).unwrap().layer_display_name(),
             "ALE Bind Redirect v4 Layer"
         );
+
+        // Custom SubLayer GUID validation: blank -> None, valid GUID -> Some, invalid -> Err
+        let blank_sub = NewRuleSpec {
+            name: "Blank Sublayer".into(),
+            remote_cidr: Some("192.0.2.1".into()),
+            sublayer_key: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(blank_sub.validate(true).unwrap().sublayer_key.is_none());
+
+        let valid_sub = NewRuleSpec {
+            name: "Custom Sublayer".into(),
+            remote_cidr: Some("192.0.2.1".into()),
+            sublayer_key: Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            valid_sub.validate(true).unwrap().sublayer_key.unwrap().to_string(),
+            "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
+        );
+
+        let bad_sub = NewRuleSpec {
+            name: "Bad Sublayer".into(),
+            remote_cidr: Some("192.0.2.1".into()),
+            sublayer_key: Some("not-a-guid".into()),
+            ..Default::default()
+        };
+        assert!(bad_sub.validate(true).is_err());
     }
 
     #[test]

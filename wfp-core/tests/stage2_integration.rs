@@ -59,6 +59,7 @@ fn stage2_mock_end_to_end_dynamic_and_persistent_lifecycle() {
         },
         weight: 12,
         persistent: false,
+        sublayer_key: None,
     };
 
     let created = dyn_mgr.add_rule(&dyn_spec).unwrap();
@@ -174,6 +175,7 @@ fn stage2_live_dynamic_session_add_list_guard_delete() {
         local_port: PortFilter::Any,
         weight: 8,
         persistent: false,
+        sublayer_key: None,
     };
 
     let created = mgr

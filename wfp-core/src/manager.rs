@@ -183,6 +183,16 @@ impl<B: WfpBackend> WfpManager<B> {
             .collect()
     }
 
+    pub fn distinct_sublayers(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .map(|r| r.sublayer.clone())
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn distinct_providers(&self) -> Vec<String> {
         self.rules
             .iter()
@@ -201,6 +211,36 @@ impl<B: WfpBackend> WfpManager<B> {
 
     pub fn export_csv_to_file(&self, query: &FilterQuery, path: &Path) -> Result<usize, WfpError> {
         let filtered = self.query(query);
+        let content = export_rules_csv(&filtered);
+        fs::write(path, content).map_err(|e| WfpError::Io(e.to_string()))?;
+        Ok(filtered.len())
+    }
+
+    pub fn export_sublayer_json_to_file(
+        &self,
+        sublayer_key: &str,
+        path: &Path,
+    ) -> Result<usize, WfpError> {
+        let filtered: Vec<&WfpRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.sublayer_key.eq_ignore_ascii_case(sublayer_key))
+            .collect();
+        let content = export_rules_json(&filtered);
+        fs::write(path, content).map_err(|e| WfpError::Io(e.to_string()))?;
+        Ok(filtered.len())
+    }
+
+    pub fn export_sublayer_csv_to_file(
+        &self,
+        sublayer_key: &str,
+        path: &Path,
+    ) -> Result<usize, WfpError> {
+        let filtered: Vec<&WfpRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.sublayer_key.eq_ignore_ascii_case(sublayer_key))
+            .collect();
         let content = export_rules_csv(&filtered);
         fs::write(path, content).map_err(|e| WfpError::Io(e.to_string()))?;
         Ok(filtered.len())
@@ -410,5 +450,50 @@ mod tests {
         assert_eq!(removed, 3);
         assert_eq!(mgr.all_rules().len(), 1);
         assert_eq!(mgr.summary().managed, 0);
+    }
+
+    #[test]
+    fn manager_adds_and_deletes_managed_rule_in_custom_sublayer() {
+        let sys_sublayer_key = "{22222222-2222-2222-2222-222222222222}";
+        let sys_rule = make_sys_rule(1, "PERMIT", "ALE Connect v4", Some("Microsoft"));
+        let backend = MockWfpBackend::with_rules(vec![sys_rule]);
+        backend.sublayers.lock().unwrap().push(SubLayerInfo {
+            sublayer_key: sys_sublayer_key.into(),
+            name: "WFP Built-in MPSSVC Windows Firewall Sublayer".into(),
+            description: String::new(),
+            provider: Some("Microsoft".into()),
+            provider_key: None,
+            weight: 0x8000,
+            flags: vec!["PERSISTENT".into()],
+        });
+
+        let mut mgr = WfpManager::new(backend);
+        mgr.refresh().unwrap();
+
+        let created = mgr
+            .add_rule(&NewRuleSpec {
+                name: "Custom Sublayer Rule".into(),
+                remote_cidr: Some("192.0.2.42".into()),
+                sublayer_key: Some(sys_sublayer_key.into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let added = mgr
+            .all_rules()
+            .iter()
+            .find(|r| r.filter_key == created.filter_key)
+            .unwrap();
+        assert_eq!(added.sublayer_key, sys_sublayer_key);
+        assert_eq!(
+            added.sublayer,
+            "WFP Built-in MPSSVC Windows Firewall Sublayer"
+        );
+        assert!(added.is_managed());
+
+        // Safe delete removes only our rule and keeps the existing rule in the same sublayer.
+        mgr.delete_managed_rule(&created.filter_key).unwrap();
+        assert_eq!(mgr.all_rules().len(), 1);
+        assert_eq!(mgr.all_rules()[0].filter_id, 1);
     }
 }

@@ -625,28 +625,15 @@ impl Win32Engine {
         res
     }
 
-    /// Ensures our dedicated Provider and SubLayer exist inside the current transaction.
-    fn ensure_provider_and_sublayer(&self, persistent: bool) -> Result<(GUID, GUID), WfpError> {
-        let (prov_key_str, sub_key_str, prov_name, sub_name) = if self.dynamic {
-            (
-                MANAGER_DYNAMIC_PROVIDER_KEY_STR,
-                MANAGER_DYNAMIC_SUBLAYER_KEY_STR,
-                MANAGER_DYNAMIC_PROVIDER_NAME,
-                MANAGER_DYNAMIC_SUBLAYER_NAME,
-            )
+    /// Ensures our dedicated Provider exists inside the current transaction.
+    fn ensure_provider(&self, persistent: bool) -> Result<GUID, WfpError> {
+        let (prov_key_str, prov_name) = if self.dynamic {
+            (MANAGER_DYNAMIC_PROVIDER_KEY_STR, MANAGER_DYNAMIC_PROVIDER_NAME)
         } else {
-            (
-                MANAGER_PROVIDER_KEY_STR,
-                MANAGER_SUBLAYER_KEY_STR,
-                MANAGER_PROVIDER_NAME,
-                MANAGER_SUBLAYER_NAME,
-            )
+            (MANAGER_PROVIDER_KEY_STR, MANAGER_PROVIDER_NAME)
         };
 
-        let mut provider_guid: GUID = GuidKey::parse(prov_key_str)
-            .map_err(WfpError::Validation)?
-            .into();
-        let sublayer_guid: GUID = GuidKey::parse(sub_key_str)
+        let provider_guid: GUID = GuidKey::parse(prov_key_str)
             .map_err(WfpError::Validation)?
             .into();
 
@@ -667,6 +654,28 @@ impl Win32Engine {
             return Err(WfpError::win32("FwpmProviderAdd0", status));
         }
 
+        Ok(provider_guid)
+    }
+
+    /// Ensures our dedicated default SubLayer exists inside the current transaction.
+    fn ensure_default_sublayer(
+        &self,
+        provider_guid: &mut GUID,
+        persistent: bool,
+    ) -> Result<GUID, WfpError> {
+        let (sub_key_str, sub_name) = if self.dynamic {
+            (
+                MANAGER_DYNAMIC_SUBLAYER_KEY_STR,
+                MANAGER_DYNAMIC_SUBLAYER_NAME,
+            )
+        } else {
+            (MANAGER_SUBLAYER_KEY_STR, MANAGER_SUBLAYER_NAME)
+        };
+
+        let sublayer_guid: GUID = GuidKey::parse(sub_key_str)
+            .map_err(WfpError::Validation)?
+            .into();
+
         let mut sub_name_w = to_wide_null(sub_name);
         let mut sub_desc_w = to_wide_null("Managed sublayer created by wfp-manager");
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
@@ -675,7 +684,7 @@ impl Win32Engine {
             name: sub_name_w.as_mut_ptr(),
             description: sub_desc_w.as_mut_ptr(),
         };
-        sublayer.providerKey = &mut provider_guid;
+        sublayer.providerKey = provider_guid;
         sublayer.weight = 0x7FFF;
         if persistent && !self.dynamic {
             sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
@@ -686,10 +695,10 @@ impl Win32Engine {
             return Err(WfpError::win32("FwpmSubLayerAdd0", status));
         }
 
-        Ok((provider_guid, sublayer_guid))
+        Ok(sublayer_guid)
     }
 
-    /// Atomically registers Provider/SubLayer (if needed) and adds a custom WFP filter.
+    /// Atomically registers our Provider (and default SubLayer when needed) and adds a custom WFP filter.
     pub fn add_filter(&self, spec: &ValidatedRuleSpec) -> Result<CreatedRule, WfpError> {
         // Resolve App ID before opening the transaction so disk errors fail fast.
         let mut app_id_bytes: Option<Vec<u8>> = match &spec.app_path {
@@ -698,8 +707,17 @@ impl Win32Engine {
         };
 
         let tx = WfpTransaction::begin(self.handle)?;
-        let (mut provider_guid, sublayer_guid) =
-            self.ensure_provider_and_sublayer(spec.persistent)?;
+        let mut provider_guid = self.ensure_provider(spec.persistent)?;
+        let default_sub_key_str = if self.dynamic {
+            MANAGER_DYNAMIC_SUBLAYER_KEY_STR
+        } else {
+            MANAGER_SUBLAYER_KEY_STR
+        };
+        let default_sub_key = GuidKey::parse(default_sub_key_str).map_err(WfpError::Validation)?;
+        let sublayer_guid: GUID = match spec.sublayer_key {
+            Some(target) if target != default_sub_key => target.into(),
+            _ => self.ensure_default_sublayer(&mut provider_guid, spec.persistent)?,
+        };
 
         // Backing storage kept alive until `FwpmFilterAdd0` finishes.
         let mut app_blob: Option<FWP_BYTE_BLOB> = None;

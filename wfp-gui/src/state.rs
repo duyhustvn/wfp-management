@@ -177,6 +177,8 @@ pub struct AddRuleForm {
     pub local_port: String,
     pub weight: u8,
     pub persistent: bool,
+    /// Empty string means WFP Manager's default SubLayer for the active session mode.
+    pub sublayer_key: String,
     pub validation_error: Option<String>,
 }
 
@@ -197,6 +199,7 @@ impl Default for AddRuleForm {
             local_port: String::new(),
             weight: 10,
             persistent: false,
+            sublayer_key: String::new(),
             validation_error: None,
         }
     }
@@ -210,9 +213,22 @@ impl AddRuleForm {
         };
     }
 
+    pub fn reset_and_open_with_sublayer(&mut self, sublayer_key: &str) {
+        *self = Self {
+            open: true,
+            sublayer_key: sublayer_key.trim().to_string(),
+            ..Default::default()
+        };
+    }
+
     pub fn to_spec(&self) -> Result<NewRuleSpec, String> {
         let remote_port = PortFilter::parse(&self.remote_port)?;
         let local_port = PortFilter::parse(&self.local_port)?;
+        let sublayer_key = if self.sublayer_key.trim().is_empty() {
+            None
+        } else {
+            Some(self.sublayer_key.trim().to_string())
+        };
 
         Ok(NewRuleSpec {
             name: self.name.clone(),
@@ -236,6 +252,7 @@ impl AddRuleForm {
             local_port,
             weight: self.weight,
             persistent: self.persistent,
+            sublayer_key,
         })
     }
 }
@@ -380,7 +397,7 @@ impl<B: WfpBackend> ViewerState<B> {
     pub fn jump_to_rules_for_sublayer(&mut self, sublayer_name: &str) {
         self.tab = ActiveTab::AllRules;
         self.query = FilterQuery {
-            search: sublayer_name.to_string(),
+            sublayer: Some(sublayer_name.to_string()),
             ..Default::default()
         };
     }
@@ -501,6 +518,44 @@ impl<B: WfpBackend> ViewerState<B> {
         }
     }
 
+    pub fn export_sublayer_json(&mut self, sublayer_key: &str, sublayer_name: &str, path: &Path) {
+        match self.manager.export_sublayer_json_to_file(sublayer_key, path) {
+            Ok(n) => {
+                self.banner = Some(Banner::Info(format!(
+                    "Đã xuất {} rules của SubLayer '{}' ra JSON: {}",
+                    n,
+                    sublayer_name,
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                self.banner = Some(Banner::Error(format!(
+                    "Xuất JSON theo SubLayer thất bại: {}",
+                    err
+                )));
+            }
+        }
+    }
+
+    pub fn export_sublayer_csv(&mut self, sublayer_key: &str, sublayer_name: &str, path: &Path) {
+        match self.manager.export_sublayer_csv_to_file(sublayer_key, path) {
+            Ok(n) => {
+                self.banner = Some(Banner::Info(format!(
+                    "Đã xuất {} rules của SubLayer '{}' ra CSV: {}",
+                    n,
+                    sublayer_name,
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                self.banner = Some(Banner::Error(format!(
+                    "Xuất CSV theo SubLayer thất bại: {}",
+                    err
+                )));
+            }
+        }
+    }
+
     pub fn submit_add_form(&mut self) -> bool {
         let spec = match self.add_form.to_spec() {
             Ok(s) => s,
@@ -523,7 +578,11 @@ impl<B: WfpBackend> ViewerState<B> {
                 true
             }
             Err(err) => {
-                self.add_form.validation_error = Some(err.to_string());
+                let mut msg = err.to_string();
+                if err.is_access_denied() && spec.sublayer_key.is_some() {
+                    msg.push_str("\nGợi ý: SubLayer đích có thể bị khóa ACL. Hãy kiểm tra ACL trong tab Layers/SubLayers hoặc dùng SubLayer mặc định của WFP Manager.");
+                }
+                self.add_form.validation_error = Some(msg);
                 false
             }
         }
@@ -955,5 +1014,97 @@ mod tests {
         st.load_acl_for_selected_sublayer();
         let sub_res = st.current_sublayer_acl(&sub_key).unwrap().as_ref().unwrap();
         assert_eq!(sub_res.admin_can_modify, Some(true));
+    }
+
+    #[test]
+    fn add_rule_form_supports_custom_sublayer_selection_and_acl_hint() {
+        let custom_key = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+        let backend = MockWfpBackend::default();
+        backend.sublayers.lock().unwrap().push(SubLayerInfo {
+            sublayer_key: custom_key.into(),
+            name: "Custom Target Sublayer".into(),
+            description: String::new(),
+            provider: Some("Test".into()),
+            provider_key: None,
+            weight: 0x4000,
+            flags: vec![],
+        });
+        let mut st = ViewerState::new(backend);
+
+        // Default form leaves sublayer_key as None.
+        st.add_form.reset_and_open();
+        assert!(st.add_form.to_spec().unwrap().sublayer_key.is_none());
+
+        // Pre-filled from SubLayers panel.
+        st.add_form.reset_and_open_with_sublayer(custom_key);
+        st.add_form.name = "Rule in custom sublayer".into();
+        st.add_form.remote_cidr = "192.0.2.10".into();
+        assert_eq!(
+            st.add_form.to_spec().unwrap().sublayer_key.as_deref(),
+            Some(custom_key)
+        );
+        assert!(st.submit_add_form());
+        let added = st.manager.all_rules().first().unwrap();
+        assert_eq!(added.sublayer_key, custom_key);
+        assert_eq!(added.sublayer, "Custom Target Sublayer");
+        assert!(added.is_managed());
+
+        // Access denied on custom sublayer appends an ACL hint.
+        let mut denied_backend = MockWfpBackend::default();
+        denied_backend.add_error = Some(wfp_core::WfpError::win32("FwpmFilterAdd0", 5));
+        let mut st_denied = ViewerState::new(denied_backend);
+        st_denied.add_form.reset_and_open_with_sublayer(custom_key);
+        st_denied.add_form.name = "Denied Rule".into();
+        st_denied.add_form.remote_cidr = "192.0.2.11".into();
+        assert!(!st_denied.submit_add_form());
+        let err_msg = st_denied.add_form.validation_error.as_deref().unwrap();
+        assert!(err_msg.contains("ACL"));
+    }
+
+    #[test]
+    fn exports_json_and_csv_filtered_by_sublayer() {
+        let mut r1 = dummy_rule(1, "PERMIT", "Rule In Sub A", "ALE Connect v4");
+        r1.sublayer = "SubLayer Alpha".into();
+        r1.sublayer_key = "{aaaa0000-0000-0000-0000-000000000001}".into();
+        let mut r2 = dummy_rule(2, "BLOCK", "Rule In Sub B", "ALE Connect v4");
+        r2.sublayer = "SubLayer Beta".into();
+        r2.sublayer_key = "{bbbb0000-0000-0000-0000-000000000002}".into();
+
+        let mut st = ViewerState::new(MockWfpBackend::with_rules(vec![r1, r2]));
+        assert_eq!(
+            st.manager.distinct_sublayers(),
+            vec!["SubLayer Alpha", "SubLayer Beta"]
+        );
+
+        // Filter via FilterQuery.sublayer
+        st.query.sublayer = Some("SubLayer Alpha".into());
+        assert_eq!(st.filtered_rules().len(), 1);
+        assert_eq!(st.filtered_rules()[0].name, "Rule In Sub A");
+
+        // Direct export by sublayer_key
+        let dir = std::env::temp_dir();
+        let json_path = dir.join("wfp_sublayer_export_test.json");
+        let csv_path = dir.join("wfp_sublayer_export_test.csv");
+
+        st.export_sublayer_json(
+            "{bbbb0000-0000-0000-0000-000000000002}",
+            "SubLayer Beta",
+            &json_path,
+        );
+        let json = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json.contains("Rule In Sub B"));
+        assert!(!json.contains("Rule In Sub A"));
+
+        st.export_sublayer_csv(
+            "{aaaa0000-0000-0000-0000-000000000001}",
+            "SubLayer Alpha",
+            &csv_path,
+        );
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("Rule In Sub A"));
+        assert!(!csv.contains("Rule In Sub B"));
+
+        let _ = std::fs::remove_file(json_path);
+        let _ = std::fs::remove_file(csv_path);
     }
 }
